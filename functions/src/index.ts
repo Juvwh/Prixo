@@ -1450,6 +1450,368 @@ export const hourlyImmoScrape = functions
     return null;
   });
 
+// --- Suivi de retour en stock -----------------------------------------------
+//
+// Collection `stock_watches` : un document par page produit surveillée,
+// strictement personnel (champ `userId`). Toutes les 30 minutes, on relit la
+// disponibilité de chaque page ; dès qu'un article repasse en stock, son
+// propriétaire — et lui seul — reçoit un mail.
+//
+// La disponibilité est lue dans le JSON-LD schema.org (`offers.availability`).
+// Sur H&M, la fiche est un « ProductGroup » qui liste TOUTES les couleurs : on
+// ne garde que les variantes dont le SKU commence par la référence de l'URL
+// (productpage.<référence>.html), faute de quoi une autre couleur en stock
+// déclencherait une fausse alerte.
+
+type StockStatus = 'in_stock' | 'out_of_stock';
+
+interface StockCheckResult {
+  status: StockStatus | null;
+  name: string | null;
+  image: string | null;
+  price: number | null;
+  error: string | null;
+  retryable: boolean;
+}
+
+// Disponibilités qui permettent de commander en ligne.
+const ORDERABLE_AVAILABILITY = /(InStock|LimitedAvailability|OnlineOnly|PreOrder|PreSale)$/i;
+
+/** Référence article contenue dans l'URL (H&M : productpage.1225620022.html). */
+function stockArticleCode(url: string): string | null {
+  const match = url.match(/productpage\.(\d{7,})\.html/i);
+  return match ? match[1] : null;
+}
+
+async function checkStockAttempt(url: string, browser: Browser, attempt: number): Promise<StockCheckResult> {
+  const fail = (error: string, retryable: boolean): StockCheckResult =>
+    ({ status: null, name: null, image: null, price: null, error, retryable });
+
+  let page: any = null;
+  try {
+    const navTimeout = attempt === 0 ? PAGE_TIMEOUT_MS : PAGE_TIMEOUT_RETRY_MS;
+
+    page = await browser.newPage();
+    page.setDefaultTimeout(navTimeout);
+    page.setDefaultNavigationTimeout(navTimeout);
+    await page.setUserAgent(USER_AGENT);
+    await page.setExtraHTTPHeaders({ 'Accept-Language': ACCEPT_LANGUAGE });
+
+    await page.setRequestInterception(true);
+    page.on('request', (req: any) => {
+      try {
+        if (
+          BLOCKED_RESOURCE_TYPES.has(req.resourceType()) ||
+          BLOCKED_HOST_PATTERNS.some(re => re.test(req.url()))
+        ) {
+          req.abort();
+        } else {
+          req.continue();
+        }
+      } catch (e) {
+        /* requête déjà résolue */
+      }
+    });
+
+    let response: any = null;
+    try {
+      response = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: navTimeout });
+    } catch (navError: any) {
+      if (!/Timeout|timed out/i.test(String(navError?.message || navError))) throw navError;
+      if (!/^https?:/i.test(page.url())) return fail("Délai d'attente dépassé (timeout)", true);
+    }
+
+    const status = response ? response.status() : 0;
+    if (status === 403 || status === 429) {
+      return fail(`Protection anti-bot ou accès refusé (erreur ${status})`, true);
+    }
+    if (status === 404 || status === 410) {
+      return fail('Article introuvable (page supprimée)', false);
+    }
+    if (status >= 500) {
+      return fail(`Le site a renvoyé une erreur ${status}`, true);
+    }
+
+    await page
+      .waitForFunction(
+        () => Array.from(document.querySelectorAll('script[type="application/ld+json"]'))
+          .some(s => /"availability"\s*:/.test(s.textContent || '')),
+        { timeout: PRICE_WAIT_MS, polling: 400 }
+      )
+      .catch(() => {
+        /* on tente quand même la lecture */
+      });
+
+    const found = await page.evaluate((articleCode: string | null) => {
+      interface Entry { sku: string; url: string; availability: string[]; name: string | null; image: string | null; price: unknown; }
+      const entries: Entry[] = [];
+      let groupName: string | null = null;
+
+      const asArray = (v: any): any[] => (Array.isArray(v) ? v : v ? [v] : []);
+      const typesOf = (node: any): string[] => asArray(node && node['@type']).map((t: any) => String(t));
+      const firstImage = (img: any): string | null => {
+        const first = asArray(img)[0];
+        if (!first) return null;
+        return typeof first === 'string' ? first : first.url || first.contentUrl || null;
+      };
+
+      const visit = (node: any, depth: number): void => {
+        if (!node || typeof node !== 'object' || depth > 8) return;
+        if (Array.isArray(node)) {
+          node.forEach(n => visit(n, depth + 1));
+          return;
+        }
+        const types = typesOf(node);
+        if (types.some(t => /ProductGroup/i.test(t)) && node.name) groupName = String(node.name).trim();
+        if (types.some(t => /^Product$/i.test(t)) && node.offers) {
+          const offers = asArray(node.offers).flatMap((o: any) => (o && o.offers ? asArray(o.offers) : [o]));
+          entries.push({
+            sku: String(node.sku || node.productID || ''),
+            url: String(offers.find((o: any) => o && o.url)?.url || node.url || ''),
+            availability: offers.map((o: any) => String((o && o.availability) || '')).filter(Boolean),
+            name: node.name ? String(node.name).trim() : null,
+            image: firstImage(node.image),
+            price: offers.find((o: any) => o && o.price != null)?.price ?? null,
+          });
+        }
+        if (node.hasVariant) visit(node.hasVariant, depth + 1);
+        if (node['@graph']) visit(node['@graph'], depth + 1);
+        if (node.mainEntity) visit(node.mainEntity, depth + 1);
+      };
+
+      document.querySelectorAll('script[type="application/ld+json"]').forEach(script => {
+        try {
+          visit(JSON.parse(script.textContent || ''), 0);
+        } catch (e) {
+          /* JSON-LD malformé */
+        }
+      });
+
+      const withAvailability = entries.filter(e => e.availability.length > 0);
+      let matched: Entry[];
+      if (articleCode) {
+        matched = withAvailability.filter(e => e.sku.startsWith(articleCode) || e.url.includes(articleCode));
+      } else {
+        const here = location.href.split(/[?#]/)[0];
+        const exact = withAvailability.filter(e => e.url && e.url.split(/[?#]/)[0] === here);
+        matched = exact.length > 0 ? exact : withAvailability;
+      }
+
+      const ogImage = document.querySelector('meta[property="og:image"]')?.getAttribute('content') || null;
+      const first = matched[0];
+      return {
+        availability: matched.flatMap(e => e.availability),
+        // Le nom de la variante porte la couleur (« Lampe ... - Bleu ancien »).
+        name: first?.name || groupName || document.title || null,
+        image: first?.image || ogImage,
+        price: first?.price ?? null,
+      };
+    }, stockArticleCode(url));
+
+    if (!found.availability.length) {
+      return fail('Disponibilité introuvable sur la page', true);
+    }
+
+    const inStock = found.availability.some((a: string) => ORDERABLE_AVAILABILITY.test(a.trim()));
+    return {
+      status: inStock ? 'in_stock' : 'out_of_stock',
+      name: found.name ? String(found.name).replace(/\s+/g, ' ').trim() : null,
+      image: found.image || null,
+      price: parsePrice(found.price),
+      error: null,
+      retryable: false,
+    };
+  } catch (error: any) {
+    const message = String(error?.message || error);
+    if (/Timeout|timed out/i.test(message)) return fail("Délai d'attente dépassé (timeout)", true);
+    if (/net::ERR_NAME_NOT_RESOLVED/i.test(message)) return fail('Domaine introuvable', false);
+    if (/net::ERR_/i.test(message)) return fail('Page inaccessible (erreur réseau)', true);
+    console.error(`Erreur de suivi de stock sur ${url}:`, message);
+    return fail('Erreur technique lors du chargement de la page', true);
+  } finally {
+    if (page) await page.close().catch(() => {});
+  }
+}
+
+async function checkStock(url: string, session: BrowserSession): Promise<StockCheckResult> {
+  let last: StockCheckResult = {
+    status: null, name: null, image: null, price: null, error: 'Erreur inconnue', retryable: false,
+  };
+  for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+    if (attempt > 0) await sleep(1500);
+    await politeWait(url);
+
+    let browser: Browser;
+    try {
+      browser = await session.get();
+    } catch (err) {
+      console.error('Impossible de lancer Chromium:', err);
+      return { ...last, error: 'Navigateur indisponible sur le serveur' };
+    }
+
+    last = await pageSlots.run(() => checkStockAttempt(url, browser, attempt));
+    if (last.status !== null || !last.retryable) break;
+  }
+  return last;
+}
+
+interface StockAlert {
+  userId: string;
+  watchRef: admin.firestore.DocumentReference;
+  name: string;
+  url: string;
+  image: string | null;
+  price: number | null;
+}
+
+function escapeHtml(text: string): string {
+  return text.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c] as string));
+}
+
+/**
+ * Relève la disponibilité de chaque document et renvoie les articles à signaler.
+ *
+ * `alertSent` vaut `false` tant que le passage en stock n'a pas été annoncé
+ * avec succès : un mail refusé par Resend est donc retenté au passage suivant,
+ * et un article qui reste en stock n'est annoncé qu'une seule fois.
+ */
+async function runStockChecks(
+  docs: admin.firestore.QueryDocumentSnapshot[],
+  deadline: number
+): Promise<StockAlert[]> {
+  const alerts: StockAlert[] = [];
+  const session = new BrowserSession();
+  try {
+    await runPool(docs, 2, async (docSnap) => {
+      if (Date.now() > deadline) return;
+      const watch = docSnap.data();
+      if (!watch.url || !watch.userId) return;
+
+      await docSnap.ref.update({ isChecking: true }).catch(() => {});
+      const result = await checkStock(watch.url, session);
+      const now = new Date().toISOString();
+
+      const update: Record<string, unknown> = { isChecking: false, lastChecked: now, lastError: result.error };
+      if (result.status) {
+        update.status = result.status;
+        if (result.status !== watch.status) update.statusChangedAt = now;
+        if (result.status === 'out_of_stock') update.alertSent = false;
+        if (!watch.name && result.name) update.name = result.name;
+        if (result.image) update.image = result.image;
+        if (result.price !== null) update.price = result.price;
+      }
+      await docSnap.ref.update(update);
+
+      if (result.status === 'in_stock' && watch.alertSent !== true) {
+        alerts.push({
+          userId: watch.userId,
+          watchRef: docSnap.ref,
+          name: watch.name || result.name || 'Article',
+          url: watch.url,
+          image: result.image || watch.image || null,
+          price: result.price ?? watch.price ?? null,
+        });
+      }
+    });
+  } finally {
+    await session.close();
+  }
+  return alerts;
+}
+
+/** Un mail par propriétaire, uniquement à l'adresse de son compte. */
+async function sendStockAlerts(alerts: StockAlert[]): Promise<void> {
+  if (alerts.length === 0) return;
+
+  const resendApiKey = process.env.RESEND_API_KEY;
+  if (!resendApiKey) {
+    console.error('RESEND_API_KEY manquante : alertes de stock non envoyées.');
+    return;
+  }
+  const resend = new Resend(resendApiKey);
+
+  const byUser = new Map<string, StockAlert[]>();
+  for (const alert of alerts) {
+    byUser.set(alert.userId, [...(byUser.get(alert.userId) || []), alert]);
+  }
+
+  for (const [userId, userAlerts] of byUser) {
+    try {
+      const email = (await admin.auth().getUser(userId)).email;
+      if (!email) continue;
+
+      const rows = userAlerts.map(a => `
+        <tr>
+          <td style="padding:12px 12px 12px 0;vertical-align:top;width:96px;">
+            ${a.image ? `<img src="${escapeHtml(a.image)}" width="88" style="border-radius:8px;display:block;" alt="" />` : ''}
+          </td>
+          <td style="padding:12px 0;vertical-align:top;font-family:Arial,sans-serif;color:#212529;">
+            <strong>${escapeHtml(a.name)}</strong><br/>
+            ${a.price !== null ? `<span style="color:#495057;">${a.price.toFixed(2).replace('.', ',')} €</span><br/>` : ''}
+            <a href="${escapeHtml(a.url)}" style="display:inline-block;margin-top:8px;padding:8px 14px;background:#212529;color:#fff;border-radius:8px;text-decoration:none;font-size:14px;">Commander maintenant</a>
+          </td>
+        </tr>`).join('');
+
+      const html = `
+        <div style="font-family:Arial,sans-serif;color:#212529;max-width:560px;">
+          <h2 style="margin:0 0 8px;">De retour en stock 🎉</h2>
+          <p style="margin:0 0 16px;color:#495057;">${userAlerts.length > 1 ? 'Ces articles sont' : 'Cet article est'} à nouveau disponible${userAlerts.length > 1 ? 's' : ''}. Les stocks partent vite !</p>
+          <table cellpadding="0" cellspacing="0" style="border-collapse:collapse;">${rows}</table>
+        </div>`;
+
+      const subject = userAlerts.length > 1
+        ? `Prixo - ${userAlerts.length} articles de retour en stock`
+        : `Prixo - De retour en stock : ${userAlerts[0].name}`;
+
+      await sendEmail(resend, email, subject, html);
+      await Promise.all(userAlerts.map(a =>
+        a.watchRef.update({ alertSent: true, lastAlertAt: new Date().toISOString() })
+      ));
+    } catch (e) {
+      console.error('Erreur envoi alerte de stock:', e);
+    }
+  }
+}
+
+export const stockWatchCheck = functions
+  .region('europe-west1')
+  .runWith({ memory: '2GB', timeoutSeconds: 300, secrets: ['RESEND_API_KEY'] })
+  .pubsub.schedule('*/30 * * * *') // Toutes les 30 minutes
+  .timeZone('Europe/Paris')
+  .onRun(async () => {
+    const snapshot = await db.collection('stock_watches').get();
+    // Rien à surveiller : on ne lance pas Chromium pour rien.
+    if (snapshot.empty) return null;
+
+    const alerts = await runStockChecks(snapshot.docs, Date.now() + 200000);
+    await sendStockAlerts(alerts);
+    return null;
+  });
+
+export const checkStockWatchesNow = functions
+  .region('europe-west1')
+  .runWith({ memory: '2GB', timeoutSeconds: 300, secrets: ['RESEND_API_KEY'] })
+  .https.onCall(async (data, context) => {
+    if (!context.auth) {
+      throw new functions.https.HttpsError('unauthenticated', 'User must be logged in.');
+    }
+
+    // Uniquement les suivis de l'appelant : ceux de l'autre compte restent privés.
+    const snapshot = await db.collection('stock_watches').where('userId', '==', context.auth.uid).get();
+    const docs = data?.watchId ? snapshot.docs.filter(d => d.id === data.watchId) : snapshot.docs;
+    if (docs.length === 0) return { success: true, message: 'Aucun article à vérifier.' };
+
+    const alerts = await runStockChecks(docs, Date.now() + 200000);
+    await sendStockAlerts(alerts);
+
+    return {
+      success: true,
+      message: alerts.length > 0
+        ? `${alerts.length} article(s) de retour en stock, e-mail envoyé.`
+        : 'Vérification terminée.',
+    };
+  });
+
 // Passage automatique quotidien : relève tous les prix puis envoie la synthèse.
 //
 // Contrainte forte : une Cloud Function gen1 est tuée à 540 s. L'ancienne

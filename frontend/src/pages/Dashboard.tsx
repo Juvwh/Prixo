@@ -10,6 +10,7 @@ import { EditBoardModal } from '../components/EditBoardModal';
 import { SettingsModal } from '../components/SettingsModal';
 import { BoardData } from '../components/Sidebar';
 import { ImmoSearch } from '../components/ImmoSearch';
+import { StockWatch } from '../components/StockWatch';
 import Masonry from 'react-masonry-css';
 import { auth, db, functions } from '../firebase/config';
 import { signOut } from 'firebase/auth';
@@ -818,6 +819,7 @@ export function Dashboard() {
   const getPageTitle = () => {
     if (selectedBoardId === 'favorites') return "Coups de cœur";
     if (selectedBoardId === 'immo_search') return "Recherche Immo";
+    if (selectedBoardId === 'stock_watch') return "Retour en stock";
     if (selectedBoardId) {
       const board = boardsData.find(b => b.id === selectedBoardId);
       return board ? board.name : "Tableau inconnu";
@@ -935,6 +937,8 @@ export function Dashboard() {
         <div className="max-w-7xl mx-auto">
           {selectedBoardId === 'immo_search' ? (
              <ImmoSearch />
+          ) : selectedBoardId === 'stock_watch' ? (
+             <StockWatch />
           ) : (
              <>
           <header className="mb-8">
