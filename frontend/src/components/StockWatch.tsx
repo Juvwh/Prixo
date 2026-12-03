@@ -20,14 +20,12 @@ interface StockWatchDoc {
   lastError?: string | null;
   isChecking?: boolean;
   alertSent?: boolean;
+  /** Refus d'accès (403/429) consécutifs. */
+  blockedCount?: number;
+  /** Suivi suspendu : le site bloque les vérifications automatiques. */
+  paused?: boolean;
   createdAt?: any;
 }
-
-// Articles proposés en un clic quand la liste est vide.
-const SUGGESTED_URLS = [
-  'https://www2.hm.com/fr_be/productpage.1225620022.html',
-  'https://www2.hm.com/pt_pt/productpage.1347341004.html',
-];
 
 function formatDateTime(value?: string): string {
   const date = value ? new Date(value) : null;
@@ -119,12 +117,6 @@ export function StockWatch() {
     }
   };
 
-  const addSuggestions = async () => {
-    for (const url of SUGGESTED_URLS) {
-      if (!watches.some(w => w.url === url)) await addWatch(url);
-    }
-  };
-
   const removeWatch = async (id: string) => {
     if (!window.confirm('Arrêter de surveiller cet article ?')) return;
     try {
@@ -166,7 +158,7 @@ export function StockWatch() {
           required
           value={newUrl}
           onChange={(e) => setNewUrl(e.target.value)}
-          placeholder="URL de la page produit (ex. H&M)"
+          placeholder="URL de la page produit"
           className="flex-1 px-4 py-2.5 bg-white border border-[#dee2e6] rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-[#a8d5ba]"
         />
         <button
@@ -182,20 +174,15 @@ export function StockWatch() {
         <div className="text-center py-16 bg-white rounded-2xl border border-gray-200 shadow-sm px-6">
           <PackageCheck className="w-12 h-12 text-gray-300 mx-auto mb-4" />
           <h3 className="text-lg font-semibold text-[#212529]">Aucun article surveillé</h3>
-          <p className="text-[#6c757d] mt-2 mb-6">Collez l'URL d'un article en rupture de stock ci-dessus.</p>
-          <button
-            onClick={addSuggestions}
-            className="inline-flex items-center px-4 py-2 bg-[#eef2f0] text-[#212529] text-sm font-medium rounded-xl hover:bg-[#dfe8e3] transition-colors"
-          >
-            <PlusSquare className="w-4 h-4 mr-2" />
-            Ajouter les 2 lampes H&M
-          </button>
+          <p className="text-[#6c757d] mt-2">Collez l'URL d'un article en rupture de stock ci-dessus.</p>
         </div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-6">
           {watches.map((watch) => {
             const inStock = watch.status === 'in_stock';
             const outOfStock = watch.status === 'out_of_stock';
+            const paused = watch.paused === true;
+            const blocked = paused || (watch.blockedCount ?? 0) > 0;
             return (
               <div key={watch.id} className="bg-white rounded-2xl border border-gray-200 shadow-sm overflow-hidden flex flex-col">
                 <div className="flex gap-4 p-4">
@@ -208,7 +195,7 @@ export function StockWatch() {
                   </div>
                   <div className="min-w-0 flex-1">
                     <h3 className="font-semibold text-[#212529] line-clamp-2" title={watch.name || watch.url}>
-                      {watch.name || 'Article en cours d’identification…'}
+                      {watch.name || (blocked ? 'Article non identifié' : 'Article en cours d’identification…')}
                     </h3>
                     <p className="text-xs text-[#6c757d] mt-0.5">{hostLabel(watch.url)}</p>
                     {typeof watch.price === 'number' && (
@@ -217,17 +204,35 @@ export function StockWatch() {
                     <span
                       className={cn(
                         'inline-flex items-center mt-2 text-xs font-semibold px-2.5 py-1 rounded-full',
-                        inStock && 'bg-[#e3f4ea] text-[#2f6b45]',
-                        outOfStock && 'bg-[#f1f3f5] text-[#6c757d]',
-                        !inStock && !outOfStock && 'bg-amber-50 text-amber-700'
+                        paused && 'bg-[#f1f3f5] text-[#495057]',
+                        !paused && inStock && 'bg-[#e3f4ea] text-[#2f6b45]',
+                        !paused && outOfStock && 'bg-[#f1f3f5] text-[#6c757d]',
+                        !paused && !inStock && !outOfStock && (blocked ? 'bg-red-50 text-red-600' : 'bg-amber-50 text-amber-700')
                       )}
                     >
-                      {inStock ? 'En stock' : outOfStock ? 'Rupture de stock' : 'En attente de vérification'}
+                      {paused
+                        ? 'Suivi en pause'
+                        : inStock
+                          ? 'En stock'
+                          : outOfStock
+                            ? 'Rupture de stock'
+                            : blocked
+                              ? 'Accès refusé par le site'
+                              : 'En attente de vérification'}
                     </span>
                   </div>
                 </div>
 
-                {watch.lastError && (
+                {blocked ? (
+                  <div className="mx-4 mb-3 text-xs bg-amber-50 text-amber-800 p-2.5 rounded-lg leading-relaxed">
+                    Ce site bloque les vérifications automatiques depuis nos serveurs.{' '}
+                    {paused
+                      ? 'Le suivi est en pause pour ne pas consommer de quota inutilement.'
+                      : `Le suivi sera mis en pause s'il reste bloqué.`}{' '}
+                    Préférez l'alerte « Me prévenir quand disponible » du site lui-même. Le bouton{' '}
+                    <RefreshCw className="w-3 h-3 inline -mt-0.5" /> retente une vérification.
+                  </div>
+                ) : watch.lastError && (
                   <div className="mx-4 mb-3 text-xs bg-red-50 text-red-600 p-2 rounded-lg">Erreur : {watch.lastError}</div>
                 )}
 

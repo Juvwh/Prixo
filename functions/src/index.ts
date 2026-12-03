@@ -1472,7 +1472,16 @@ interface StockCheckResult {
   price: number | null;
   error: string | null;
   retryable: boolean;
+  /** Le site a refusé l'accès (403/429) : protection anti-robots. */
+  blocked?: boolean;
 }
+
+// Après autant de refus d'accès (403/429) consécutifs, le suivi est mis en
+// pause : certains sites (H&M notamment) bloquent toute visite venant d'un
+// serveur, et relancer Chromium toutes les 30 minutes pour se faire refuser ne
+// fait que consommer du quota. Une vérification manuelle de l'article (bouton
+// « Vérifier » de sa carte) retente malgré la pause et la lève si elle réussit.
+const STOCK_BLOCKED_PAUSE_THRESHOLD = 3;
 
 // Disponibilités qui permettent de commander en ligne.
 const ORDERABLE_AVAILABILITY = /(InStock|LimitedAvailability|OnlineOnly|PreOrder|PreSale)$/i;
@@ -1523,7 +1532,7 @@ async function checkStockAttempt(url: string, browser: Browser, attempt: number)
 
     const status = response ? response.status() : 0;
     if (status === 403 || status === 429) {
-      return fail(`Protection anti-bot ou accès refusé (erreur ${status})`, true);
+      return { ...fail(`Protection anti-bot ou accès refusé (erreur ${status})`, true), blocked: true };
     }
     if (status === 404 || status === 410) {
       return fail('Article introuvable (page supprimée)', false);
@@ -1700,6 +1709,18 @@ async function runStockChecks(
         if (result.image) update.image = result.image;
         if (result.price !== null) update.price = result.price;
       }
+
+      // Refus d'accès consécutifs : on compte, et on met en pause au-delà du
+      // seuil. Une lecture réussie remet tout à zéro ; une autre erreur
+      // (timeout, réseau…) ne change rien au compteur.
+      if (result.blocked) {
+        const blockedCount = (Number(watch.blockedCount) || 0) + 1;
+        update.blockedCount = blockedCount;
+        update.paused = blockedCount >= STOCK_BLOCKED_PAUSE_THRESHOLD;
+      } else if (result.status) {
+        update.blockedCount = 0;
+        update.paused = false;
+      }
       await docSnap.ref.update(update);
 
       if (result.status === 'in_stock' && watch.alertSent !== true) {
@@ -1780,10 +1801,11 @@ export const stockWatchCheck = functions
   .timeZone('Europe/Paris')
   .onRun(async () => {
     const snapshot = await db.collection('stock_watches').get();
+    const active = snapshot.docs.filter(d => d.data().paused !== true);
     // Rien à surveiller : on ne lance pas Chromium pour rien.
-    if (snapshot.empty) return null;
+    if (active.length === 0) return null;
 
-    const alerts = await runStockChecks(snapshot.docs, Date.now() + 200000);
+    const alerts = await runStockChecks(active, Date.now() + 200000);
     await sendStockAlerts(alerts);
     return null;
   });
@@ -1798,8 +1820,17 @@ export const checkStockWatchesNow = functions
 
     // Uniquement les suivis de l'appelant : ceux de l'autre compte restent privés.
     const snapshot = await db.collection('stock_watches').where('userId', '==', context.auth.uid).get();
-    const docs = data?.watchId ? snapshot.docs.filter(d => d.id === data.watchId) : snapshot.docs;
-    if (docs.length === 0) return { success: true, message: 'Aucun article à vérifier.' };
+    // Un article précis est vérifié même en pause (c'est ainsi qu'on la lève) ;
+    // « Vérifier maintenant » sur toute la liste ignore les suivis en pause.
+    const docs = data?.watchId
+      ? snapshot.docs.filter(d => d.id === data.watchId)
+      : snapshot.docs.filter(d => d.data().paused !== true);
+    if (docs.length === 0) {
+      return {
+        success: true,
+        message: snapshot.empty ? 'Aucun article à vérifier.' : 'Tous les suivis sont en pause.',
+      };
+    }
 
     const alerts = await runStockChecks(docs, Date.now() + 200000);
     await sendStockAlerts(alerts);
