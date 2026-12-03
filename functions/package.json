@@ -16,7 +16,7 @@
   "license": "ISC",
   "type": "commonjs",
   "engines": {
-    "node": "20"
+    "node": "22"
   },
   "dependencies": {
     "@sparticuz/chromium": "^143.0.4",
